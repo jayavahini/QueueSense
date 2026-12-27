@@ -1,0 +1,187 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userPath(id) { return /databases/$(database)/documents/users/$(id); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function active() { return signedIn() && me().get('disabled', false) != true; }
+    function isAdmin() { return active() && me().role == 'Admin'; }
+    function isVisitor() { return active() && me().role == 'Visitor'; }
+    function isStaffOf(queueId) {
+      return active() && me().role == 'Staff' && queueId in me().get('assignedPlaces', []);
+    }
+    function lockPath() { return /databases/$(database)/documents/locks/$(request.auth.uid); }
+    function legacyLockPath(queueId) { return /databases/$(database)/documents/locks/$(queueId + '_' + request.auth.uid); }
+    function entryPath(id) { return /databases/$(database)/documents/entries/$(id); }
+    function entryAfter(id) { return getAfter(entryPath(id)).data; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // Admin-only catch-all is intentional: administrators can operate every collection,
+    // while all non-admin access is governed by the explicit rules below.
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    match /users/{id} {
+      allow get: if isAdmin() || (signedIn() && request.auth.uid == id);
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == id
+        && request.resource.data.role in ['Visitor', 'Staff']
+        && request.resource.data.assignedPlaces == []
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string
+        && request.resource.data.phone is string
+        && (!('requestedPlaceId' in request.resource.data) || request.resource.data.requestedPlaceId == '' || exists(/databases/$(database)/documents/places/$(request.resource.data.requestedPlaceId)));
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == id
+        && changed().hasOnly(['name', 'phone'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.phone is string && request.resource.data.phone.size() <= 20);
+      allow delete: if isAdmin();
+    }
+
+    match /places/{id} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /queues/{queueId} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isStaffOf(queueId) && changed().hasOnly(['currentServing', 'stats', 'serviceSamples', 'accuracySamples', 'updatedAt']))
+        || (isVisitor() && resource.data.status == 'Open'
+          && changed().hasOnly(['lastToken'])
+          && request.resource.data.lastToken == resource.data.lastToken + 1
+          && !exists(lockPath()) && existsAfter(lockPath()));
+
+      match /line/{entryId} {
+        allow read: if signedIn() && active();
+        allow create: if isVisitor()
+          && entryAfter(entryId).visitorId == request.auth.uid
+          && entryAfter(entryId).queueId == queueId
+          && request.resource.data.priority == false
+          && request.resource.data.state == 'Waiting'
+          && request.resource.data.tokenSeq == entryAfter(entryId).tokenSeq;
+        allow update: if isAdmin() || isStaffOf(queueId)
+          || (isVisitor()
+            && get(entryPath(entryId)).data.visitorId == request.auth.uid
+            && changed().hasOnly(['pending'])
+            && request.resource.data.pending == true
+            && getAfter(entryPath(entryId)).data.priorityRequest.status == 'Pending');
+        allow delete: if isAdmin() || isStaffOf(queueId)
+          || (isVisitor() && entryAfter(entryId).visitorId == request.auth.uid
+            && entryAfter(entryId).status == 'Left');
+      }
+
+      match /reports/{visitorId} {
+        allow read: if signedIn() && active();
+        allow create, update: if isVisitor() && request.auth.uid == visitorId
+          && (exists(lockPath()) || exists(legacyLockPath(queueId)))
+          && request.resource.data.keys().hasOnly(['position', 'pace', 'at'])
+          && request.resource.data.position is int && request.resource.data.position >= 0
+          && request.resource.data.pace >= 0 && request.resource.data.pace <= 60
+          && request.resource.data.at <= request.time + duration.value(5, 'm');
+        allow delete: if isAdmin() || (signedIn() && request.auth.uid == visitorId);
+      }
+    }
+
+    // A single document per visitor enforces one active queue across all places.
+    match /locks/{visitorId} {
+      allow get: if isAdmin() || (signedIn() && active() && (
+        request.auth.uid == visitorId || (resource == null && me().role == 'Staff') || (resource != null && isStaffOf(resource.data.queueId))));
+      allow list: if isAdmin();
+      allow create: if isVisitor() && request.auth.uid == visitorId
+        && request.resource.data.keys().hasOnly(['entryId', 'visitorId', 'queueId'])
+        && request.resource.data.visitorId == request.auth.uid
+        && entryAfter(request.resource.data.entryId).visitorId == request.auth.uid
+        && entryAfter(request.resource.data.entryId).queueId == request.resource.data.queueId;
+      allow update: if false;
+      allow delete: if isAdmin()
+        || (isStaffOf(resource.data.queueId))
+        || (isVisitor() && request.auth.uid == visitorId
+          && entryAfter(resource.data.entryId).status == 'Left');
+    }
+
+    match /entries/{id} {
+      allow read: if isAdmin() || (active() && (
+        resource.data.visitorId == request.auth.uid || isStaffOf(resource.data.queueId)));
+      allow create: if isVisitor()
+        && request.resource.data.visitorId == request.auth.uid
+        && request.resource.data.visitorName == me().name
+        && request.resource.data.status == 'Waiting'
+        && request.resource.data.priority == false
+        && request.resource.data.priorityRequest == null
+        && request.resource.data.entryTime == request.time
+        && get(/databases/$(database)/documents/queues/$(request.resource.data.queueId)).data.status == 'Open'
+        && get(/databases/$(database)/documents/places/$(request.resource.data.queueId)).data.operatingStatus == 'Open'
+        && request.resource.data.tokenSeq == getAfter(/databases/$(database)/documents/queues/$(request.resource.data.queueId)).data.lastToken
+        && getAfter(lockPath()).data.entryId == id;
+      allow update: if isAdmin()
+        || (isStaffOf(resource.data.queueId)
+          && changed().hasOnly(['status', 'calledAt', 'closedAt', 'priority', 'priorityReason', 'priorityRequest', 'updatedAt', 'completedBy', 'completedByName'])
+          && (!('completedBy' in request.resource.data)
+            || (request.resource.data.completedBy == request.auth.uid
+              && request.resource.data.status == 'Completed'
+              && request.resource.data.completedByName is string)))
+        || (isVisitor() && resource.data.visitorId == request.auth.uid && (
+          (resource.data.status in ['Waiting', 'Called']
+            && changed().hasOnly(['status', 'closedAt'])
+            && request.resource.data.status == 'Left'
+            && !existsAfter(lockPath()))
+          || (resource.data.status == 'Waiting'
+            && resource.data.priorityRequest == null
+            && changed().hasOnly(['priorityRequest'])
+            && request.resource.data.priorityRequest.status == 'Pending'
+            && request.resource.data.priorityRequest.type in ['Elderly', 'Pregnant', 'Emergency']
+            && request.resource.data.priorityRequest.reason is string
+            && request.resource.data.priorityRequest.reason.size() <= 200)
+        ));
+      allow delete: if isAdmin();
+    }
+
+    match /ratings/{entryId} {
+      allow read: if true;
+      allow create: if isVisitor()
+        && request.resource.data.entryId == entryId
+        && get(entryPath(entryId)).data.visitorId == request.auth.uid
+        && get(entryPath(entryId)).data.status == 'Completed'
+        && request.resource.data.placeId == get(entryPath(entryId)).data.queueId
+        && request.resource.data.staffId == get(entryPath(entryId)).data.completedBy
+        && request.resource.data.staffName is string
+        && request.resource.data.stars is int
+        && request.resource.data.stars >= 1 && request.resource.data.stars <= 5;
+      allow update, delete: if isAdmin();
+    }
+
+
+    match /ratingFeedback/{entryId} {
+      allow get: if isAdmin() || (signedIn() && active() && resource.data.visitorId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if isVisitor()
+        && request.resource.data.entryId == entryId
+        && request.resource.data.visitorId == request.auth.uid
+        && get(entryPath(entryId)).data.visitorId == request.auth.uid
+        && get(entryPath(entryId)).data.status == 'Completed'
+        && request.resource.data.staffId == get(entryPath(entryId)).data.completedBy
+        && request.resource.data.feedback is string
+        && request.resource.data.feedback.size() <= 500;
+      allow update, delete: if isAdmin();
+    }
+
+    match /audit/{id} {
+      allow create: if isStaffOf(request.resource.data.queueId)
+        && request.resource.data.staffId == request.auth.uid;
+      allow read: if isAdmin() || isStaffOf(resource.data.queueId);
+      allow update, delete: if isAdmin();
+    }
+
+    match /contactMessages/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['name', 'email', 'subject', 'message', 'createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.email is string && request.resource.data.email.size() <= 160
+        && request.resource.data.subject is string && request.resource.data.subject.size() <= 160
+        && request.resource.data.message is string && request.resource.data.message.size() <= 3000;
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}
